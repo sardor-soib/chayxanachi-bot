@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+from datetime import datetime, timedelta
 
 from aiogram import Bot, Dispatcher
 from aiogram.types import BotCommand, BotCommandScopeChat, BotCommandScopeChatAdministrators
@@ -31,9 +32,19 @@ async def setup_commands(bot: Bot) -> None:
         logging.exception("Could not set the command menu")
 
 
-async def daily(bot: Bot, brain: Brain) -> None:
+async def daily(bot: Bot, brain: Brain, sched: AsyncIOScheduler) -> None:
     brain.store.decay()
-    await post(bot, await brain.basic_tip(), "bt")
+    await basic(bot, brain, sched)
+
+
+async def basic(bot: Bot, brain: Brain, sched: AsyncIOScheduler, retry: bool = True) -> None:
+    """Post the daily tip; if the LLM fails, try once more a bit later instead of skipping the day."""
+    text = await brain.basic_tip()
+    if text:
+        await post(bot, text, "bt")
+    elif retry:
+        sched.add_job(basic, "date", run_date=datetime.now() + timedelta(minutes=config.BASIC_RETRY_MINUTES),
+                      args=[bot, brain, sched, False])
 
 
 async def main() -> None:
@@ -58,7 +69,7 @@ async def main() -> None:
             logging.exception("Intro not sent (check GROUP_ID, membership, write rights)")
 
     sched = AsyncIOScheduler(timezone=config.TIMEZONE)
-    sched.add_job(daily, "cron", hour=config.BASIC_TIP_HOUR, minute=config.BASIC_TIP_MINUTE, args=[bot, brain])
+    sched.add_job(daily, "cron", hour=config.BASIC_TIP_HOUR, minute=config.BASIC_TIP_MINUTE, args=[bot, brain, sched])
     # Retries a failed context update even if the chat goes quiet.
     sched.add_job(update_and_post, "interval", minutes=config.RETRY_MINUTES, args=[bot, brain])
     sched.start()

@@ -291,3 +291,31 @@ async def test_media_is_sent_from_disk_and_temp_dir_removed(monkeypatch):
     await media.handle_link(Msg(), ("x", "u", "1"))
     assert isinstance(seen["file"], FSInputFile)
     assert not seen["dir"].exists()
+
+
+async def test_failed_daily_tip_is_retried_once():
+    from groupbot import main
+
+    class FakeBrain:
+        def __init__(self, *tips):
+            self.tips = list(tips)
+        async def basic_tip(self):
+            return self.tips.pop(0)
+
+    class Sched:
+        jobs = []
+        def add_job(self, fn, trigger, run_date, args):
+            self.jobs.append(args)
+
+    class Bot:
+        sent = []
+        async def send_message(self, chat, text, reply_markup=None):
+            self.sent.append(text)
+
+    sched, bot = Sched(), Bot()
+    await main.basic(bot, FakeBrain(None), sched)
+    assert len(sched.jobs) == 1 and bot.sent == []
+    await main.basic(*sched.jobs[0][:1], FakeBrain(None), sched, retry=False)  # second failure: no more retries
+    assert len(sched.jobs) == 1
+    await main.basic(bot, FakeBrain("Maslahat"), sched)
+    assert bot.sent == ["Maslahat"]

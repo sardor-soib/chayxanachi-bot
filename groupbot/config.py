@@ -17,6 +17,7 @@ OBSERVE_DAYS = int(os.getenv("OBSERVE_DAYS", "7"))  # default; admins change it 
 BASIC_TIP_HOUR = 18
 BASIC_TIP_MINUTE = 0
 BASIC_NO_REPEAT = 30  # recent basic-tip themes the LLM must avoid
+BASIC_RETRY_MINUTES = 15  # one retry when the daily tip fails
 
 # Context tip: rolling memory updated every N messages.
 CONTEXT_MIN_MESSAGES = 20

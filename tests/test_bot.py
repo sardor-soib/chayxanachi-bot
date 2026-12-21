@@ -226,13 +226,14 @@ def test_reply_text_skips_thinking_and_refusals():
 
 
 async def test_x_media_only_from_twitter_hosts():
-    from groupbot.media import fetch_bytes
+    from pathlib import Path
+    from groupbot.media import fetch_to
 
     class NoNetwork:
         def get(self, *a, **k):
             raise AssertionError("must not request this URL")
     for url in ("http://pbs.twimg.com/a.jpg", "https://127.0.0.1/x", "https://evil.example/pbs.twimg.com"):
-        assert await fetch_bytes(NoNetwork(), url) is None
+        assert await fetch_to(NoNetwork(), url, Path("unused")) == 0
 
 
 def test_media_and_llm_limits_are_separate():
@@ -253,3 +254,29 @@ async def test_background_task_errors_are_logged(caplog):
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert "Background task failed (ValueError)" in caplog.text
+
+
+async def test_media_is_sent_from_disk_and_temp_dir_removed(monkeypatch):
+    from aiogram.types import FSInputFile
+    from groupbot import media
+    seen = {}
+
+    async def fake_x(user, tid, outdir):
+        p = media.Path(outdir) / "x_0.jpg"
+        p.write_bytes(b"jpg")
+        seen["dir"] = media.Path(outdir)
+        return [("photo", p)]
+
+    class Bot:
+        async def send_chat_action(self, *a): pass
+
+    class Msg:
+        chat = type("C", (), {"id": 1})
+        bot = Bot()
+        async def reply_photo(self, f):
+            seen["file"] = f
+            assert f.path.read_bytes() == b"jpg"  # still on disk while sending
+    monkeypatch.setattr(media, "get_x_media", fake_x)
+    await media.handle_link(Msg(), ("x", "u", "1"))
+    assert isinstance(seen["file"], FSInputFile)
+    assert not seen["dir"].exists()

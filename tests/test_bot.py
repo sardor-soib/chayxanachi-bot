@@ -319,3 +319,87 @@ async def test_failed_daily_tip_is_retried_once():
     assert len(sched.jobs) == 1
     await main.basic(bot, FakeBrain("Maslahat"), sched)
     assert bot.sent == ["Maslahat"]
+
+
+# ---------------------------------------------------------------- handlers
+from types import SimpleNamespace as NS
+
+from groupbot import handlers
+
+
+def user(uid, is_bot=False):
+    return NS(id=uid, is_bot=is_bot)
+
+
+class FakeTgBot:
+    async def me(self):
+        return NS(username="Chayxanachi_bot")
+
+
+def tg_msg(text, uid=1, reply_to=None, quote=None):
+    async def answer(*a, **k):
+        pass
+    return NS(text=text, from_user=user(uid), reply_to_message=reply_to, quote=quote,
+              bot=FakeTgBot(), answer=answer)
+
+
+@pytest.fixture
+def spawned(monkeypatch):
+    calls = []
+
+    def fake_spawn(coro):
+        calls.append((coro.cr_code.co_name, coro.cr_frame.f_locals))
+        coro.close()
+    monkeypatch.setattr(handlers, "spawn", fake_spawn)
+    return calls
+
+
+async def run_on_text(m, store):
+    brain = Brain(store, FakeLLM())
+    await handlers.on_text(m, brain, Assistant(store, FakeLLM()))
+    return brain
+
+
+async def test_mention_is_a_question_without_the_mention(store, spawned):
+    await run_on_text(tg_msg("@chayxanachi_bot qalaysiz?"), store)
+    assert [(n, l["question"]) for n, l in spawned] == [("answer_question", "qalaysiz?")]
+
+
+async def test_reply_to_bot_answer_is_a_follow_up_but_reply_to_a_person_is_not(store, spawned):
+    store.add_answer(10)
+    await run_on_text(tg_msg("va keyin?", reply_to=NS(message_id=10, from_user=user(99, is_bot=True))), store)
+    assert [n for n, _ in spawned] == ["answer_question"]
+    spawned.clear()
+    await run_on_text(tg_msg("ha", uid=1, reply_to=NS(message_id=11, from_user=user(2))), store)
+    assert spawned == [] and store.counts()["pairs"] == 1
+
+
+async def test_links_respect_the_media_limit(store, spawned, monkeypatch):
+    monkeypatch.setattr(config, "MEDIA_DAILY_LIMIT", 1)
+    for _ in range(2):
+        await run_on_text(tg_msg("https://x.com/a/status/1"), store)
+    assert [n for n, _ in spawned] == ["handle_link"]
+
+
+def test_replied_text_prefers_the_quote():
+    assert handlers.replied_text(NS(quote=NS(text="part"), reply_to_message=NS(text="all"))) == "part"
+    assert handlers.replied_text(NS(quote=None, reply_to_message=NS(text=None, caption="cap"))) == "cap"
+    assert handlers.replied_text(NS(quote=None, reply_to_message=None)) == ""
+
+
+async def test_feedback_counts_one_vote_per_message(store):
+    from aiogram.exceptions import TelegramBadRequest
+    pressed = []
+
+    async def edit(reply_markup=None):
+        if pressed:
+            raise TelegramBadRequest(method=None, message="not modified")
+        pressed.append(1)
+
+    async def cb_answer(text):
+        pass
+    cb = NS(data="bt:1", message=NS(edit_reply_markup=edit), answer=cb_answer)
+    brain = Brain(store, FakeLLM())
+    await handlers.on_feedback(cb, brain)
+    await handlers.on_feedback(cb, brain)
+    assert store.get("bt_ok") == 1

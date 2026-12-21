@@ -11,6 +11,19 @@
 - Never touched: `.env`, `state.db`, `venv/`, cookies or any other file in `/opt/groupbot`.
 - Pushes to `dev` never deploy; protected variables are only visible to `main`.
 
+## New Red Hat VM (RHEL / Rocky / Alma 9 or 10)
+`deploy/setup-rhel.sh` does step 2 below in one go on a fresh VM: EPEL + `ffmpeg-free`, Python 3.14
+via uv (RHEL has no 3.14 package), the `deploy` user, sudoers and journal access, `/opt/groupbot/venv`,
+an empty `.env` template (mode 600, never overwritten) and the `groupbot` systemd unit running as `deploy`.
+On RHEL itself the VM must be registered (`subscription-manager register`) so CRB can be enabled.
+```bash
+# as root, from a checkout of this repo on the VM (also installs the code), or copy the script alone
+CI_PUBKEY="$(cat groupbot_ci.pub)" bash deploy/setup-rhel.sh
+nano /opt/groupbot/.env && systemctl start groupbot && journalctl -u groupbot -f
+```
+Then set `DEPLOY_HOST` / `SSH_KNOWN_HOSTS` in GitLab (step 3) for the new IP. To move the bot, stop the
+old service and copy `state.db` (and `.env`) across, so pairs, tags and the context summary are kept.
+
 ## One-time setup
 
 ### 1. Key pair (on your computer)

@@ -3,7 +3,6 @@ import asyncio
 import logging
 import re
 import time
-from collections import deque
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -102,9 +101,6 @@ async def cmd_tip(m: Message, brain: Brain):
         await m.answer("Hozircha maslahat tuzib bo'lmadi.")
 
 
-# shortcut: answer ids live in RAM, so after a restart replies to older answers need a mention.
-_answer_ids: deque = deque(maxlen=500)
-
 LIMIT_TEXT = f"Bugungi limit tugadi ({config.ASSIST_DAILY_LIMIT} ta). Ertaga yana so'rang."
 FAIL_LLM = "Hozir javob bera olmadim, keyinroq urinib ko'ring."
 
@@ -136,7 +132,7 @@ async def answer_question(m: Message, question: str, assistant: Assistant, brain
         logging.warning("Question failed (%s)", type(e).__name__)
         text = ""
     sent = await m.reply(text or FAIL_LLM)
-    _answer_ids.append(sent.message_id)
+    brain.store.add_answer(sent.message_id)
 
 
 @router.message(Command("savol"), in_group)
@@ -186,7 +182,7 @@ async def on_text(m: Message, brain: Brain, assistant: Assistant):
     me = await m.bot.me()
     mention = f"@{me.username}"
     # Replies count as questions only when they answer one of the bot's answers, not a tip or a poll.
-    follow_up = m.reply_to_message and m.reply_to_message.message_id in _answer_ids
+    follow_up = m.reply_to_message and brain.store.is_answer(m.reply_to_message.message_id)
     if follow_up or mention.lower() in m.text.lower():
         spawn(answer_question(m, re.sub(re.escape(mention), "", m.text, flags=re.I).strip(), assistant, brain))
     for link in find_links(m.text):

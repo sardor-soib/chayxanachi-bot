@@ -5,26 +5,21 @@ from typing import Awaitable, Callable
 from zoneinfo import ZoneInfo
 
 from . import config, llm
+from .storage import Store
 
 Ask = Callable[[str, str, int], Awaitable[dict]]
 
 
 class Assistant:
-    def __init__(self, ask: Ask = llm.ask):
+    def __init__(self, store: Store, ask: Ask = llm.ask):
+        self.store = store
         self.ask = ask
-        # shortcut: counts live in RAM and reset on restart; persist them if people abuse restarts.
-        self.used: dict[tuple[str, str, str], int] = {}
 
     def allow(self, user: str, now: float | None = None, kind: str = "llm",
               limit: int = config.ASSIST_DAILY_LIMIT) -> bool:
         """Count one use of `kind` for this user today; False once the daily limit is reached."""
         day = datetime.fromtimestamp(now or time.time(), ZoneInfo(config.TIMEZONE)).date().isoformat()
-        self.used = {k: v for k, v in self.used.items() if k[1] == day}
-        key = (user, day, kind)
-        if self.used.get(key, 0) >= limit:
-            return False
-        self.used[key] = self.used.get(key, 0) + 1
-        return True
+        return self.store.use(user, day, kind, limit)
 
     async def answer(self, question: str, context: str = "") -> str:
         prompt = f"REPLIED MESSAGE:\n{context}\n\nQUESTION:\n{question}" if context else question

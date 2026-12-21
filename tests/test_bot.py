@@ -178,8 +178,8 @@ async def test_basic_tip_passes_recent_themes(store):
 from groupbot.assist import Assistant
 
 
-def test_daily_limit_per_user_and_reset_next_day():
-    a = Assistant(FakeLLM())
+def test_daily_limit_per_user_and_reset_next_day(store):
+    a = Assistant(store, FakeLLM())
     day1 = 1_765_000_000  # fixed timestamp
     assert all(a.allow("u1", day1) for _ in range(config.ASSIST_DAILY_LIMIT))
     assert not a.allow("u1", day1)
@@ -187,18 +187,29 @@ def test_daily_limit_per_user_and_reset_next_day():
     assert a.allow("u1", day1 + config.DAY)  # next day resets
 
 
-async def test_poll_is_cleaned_to_telegram_limits():
+def test_limits_and_answers_survive_restart(tmp_path):
+    path = str(tmp_path / "s.db")
+    now = 1_765_000_000
+    a = Assistant(Store(path, "salt"), FakeLLM())
+    assert all(a.allow("u", now, kind="media", limit=2) for _ in range(2))
+    a.store.add_answer(77)
+    s2 = Store(path, "salt")  # restart
+    assert not Assistant(s2, FakeLLM()).allow("u", now, kind="media", limit=2)
+    assert s2.is_answer(77) and not s2.is_answer(78)
+
+
+async def test_poll_is_cleaned_to_telegram_limits(store):
     opts = ["Shanba", "shanba", "Yakshanba"] + [f"v{i}" for i in range(20)]
-    a = Assistant(FakeLLM({"question": "Qachon uchrashamiz?", "options": opts}, {"question": "Q", "options": ["one"]}))
+    a = Assistant(store, FakeLLM({"question": "Qachon uchrashamiz?", "options": opts}, {"question": "Q", "options": ["one"]}))
     q, options = await a.poll("shanba yoki yakshanba?")
     assert q == "Qachon uchrashamiz?"
     assert options[:2] == ["Shanba", "Yakshanba"] and len(options) == config.POLL_MAX_OPTIONS
     assert await a.poll("x") is None  # fewer than 2 options: no poll
 
 
-async def test_answer_includes_replied_message():
+async def test_answer_includes_replied_message(store):
     llm = FakeLLM({"answer": "Javob"})
-    a = Assistant(llm)
+    a = Assistant(store, llm)
     assert await a.answer("bu nima?", "asl xabar") == "Javob"
     assert "asl xabar" in llm.prompts[0] and "bu nima?" in llm.prompts[0]
 
@@ -236,8 +247,8 @@ async def test_x_media_only_from_twitter_hosts():
         assert await fetch_to(NoNetwork(), url, Path("unused")) == 0
 
 
-def test_media_and_llm_limits_are_separate():
-    a = Assistant(FakeLLM())
+def test_media_and_llm_limits_are_separate(store):
+    a = Assistant(store, FakeLLM())
     now = 1_765_000_000
     assert all(a.allow("u", now, kind="media", limit=2) for _ in range(2))
     assert not a.allow("u", now, kind="media", limit=2)

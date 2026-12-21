@@ -44,7 +44,7 @@ async def main() -> None:
     bot = Bot(config.BOT_TOKEN)
     store = Store(config.DB_PATH, config.SALT)
     brain = Brain(store)
-    dp = Dispatcher(brain=brain, assistant=Assistant())
+    dp = Dispatcher(brain=brain, assistant=Assistant(store))
     dp.include_router(router)
 
     me = await bot.get_me()

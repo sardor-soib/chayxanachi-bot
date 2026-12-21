@@ -1,0 +1,4 @@
+# Human code owners must approve pull requests.
+* @sardor-soib
+/.claude/ @sardor-soib
+/.github/ @sardor-soib

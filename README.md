@@ -8,7 +8,7 @@ GroupBot project, developed with Claude Code following Anthropic's AI-native SDL
 | Design | Claude Code plan mode |
 | Build | `CLAUDE.md` (team rules, commands) |
 | Test | Test/lint commands in `CLAUDE.md` |
-| Deploy | `.claude/hooks/require-approval.sh`, `.gitlab/CODEOWNERS` |
+| Deploy | `.github/workflows/ci.yml`, `.claude/hooks/require-approval.sh`, `.github/CODEOWNERS` |
 | Maintain | New issues → new intent files |
 
 ## Getting started

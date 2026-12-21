@@ -1,0 +1,50 @@
+# Tests on every push and pull request; auto-deploy to the Hetzner server on main.
+# Setup (server user, secrets): docs/deploy.md
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - run: pip install -q -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: production
+    concurrency:
+      group: production  # never two deploys at once
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - name: Upload and deploy
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+          TARGET: ${{ vars.DEPLOY_USER || 'deploy' }}@${{ secrets.DEPLOY_HOST }}
+        run: |
+          eval "$(ssh-agent -s)"
+          # Browser pastes may add \r and drop the final newline; both break ssh-add.
+          { printf '%s' "$SSH_PRIVATE_KEY" | tr -d '\r'; echo; } | ssh-add -
+          mkdir -p ~/.ssh && printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          rsync -az --delete bot.py requirements.txt groupbot deploy/deploy.sh "$TARGET:/opt/groupbot/.release/"
+          ssh "$TARGET" 'bash /opt/groupbot/.release/deploy.sh'

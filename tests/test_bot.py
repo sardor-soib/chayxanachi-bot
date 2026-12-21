@@ -401,3 +401,25 @@ async def test_feedback_counts_one_vote_per_message(store):
     await handlers.on_feedback(cb, brain)
     await handlers.on_feedback(cb, brain)
     assert store.get("bt_ok") == 1
+
+
+async def test_voice_is_transcribed_and_handled_like_text(store, spawned, monkeypatch):
+    calls = []
+
+    async def fake_transcribe(bot, file_id, filename):
+        calls.append(filename)
+        return "Ertaga futbolga boramizmi?"
+    monkeypatch.setattr(handlers, "transcribe", fake_transcribe)
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "k")
+    m = tg_msg(None)
+    m.voice, m.video_note = NS(file_id="f", duration=5), None
+    brain = Brain(store, FakeLLM())
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    assert calls == ["voice.ogg"] and brain.buffer[0]["t"] == "ertaga futbolga boramizmi?"
+
+    m.voice = NS(file_id="f", duration=config.STT_MAX_SECONDS + 1)  # too long: skipped
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "")  # no key: voice ignored as before
+    m.voice = NS(file_id="f", duration=5)
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    assert calls == ["voice.ogg"]

@@ -9,6 +9,7 @@ MODEL = os.getenv("MODEL", "claude-haiku-5-5")
 DB_PATH = os.getenv("DB_PATH", "state.db")
 IG_COOKIES = os.getenv("IG_COOKIES")  # optional cookies.txt for Instagram
 TIMEZONE = "Asia/Tashkent"
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")  # optional: voice and video notes are ignored without it
 
 # Observation period: relationship study only (pair states, compromise posts).
 OBSERVE_DAYS = int(os.getenv("OBSERVE_DAYS", "7"))  # default; admins change it with /kuzatuv N
@@ -52,6 +53,13 @@ PAIR_TTL_DAYS = 90
 ASSIST_DAILY_LIMIT = 10  # LLM uses per person per day
 MEDIA_DAILY_LIMIT = 20  # media links per person per day
 POLL_MAX_OPTIONS = 10
+
+# Voice messages and video notes (speech-to-text).
+STT_MODEL = os.getenv("STT_MODEL", "gpt-4o-transcribe")
+STT_LANGUAGE = "uz"
+STT_PROMPT = "O'zbekcha suhbat, lotin yozuvida."  # nudges the model to Uzbek Latin script
+STT_MAX_SECONDS = 300  # longer recordings are skipped to cap cost
+STT_DAILY_LIMIT = 30  # transcriptions per person per day
 
 # Media download.
 MAX_BYTES = 49_000_000  # Telegram bot upload limit is ~50 MB

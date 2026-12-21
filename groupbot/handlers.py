@@ -13,13 +13,14 @@ from . import config
 from .detect import normalize
 from .assist import Assistant
 from .media import find_links, handle_link
+from .stt import transcribe
 from .tips import Brain
 
 router = Router()
 in_group = F.chat.id == config.GROUP_ID
 _tasks: set = set()
 
-INTRO = "Salom! Men guruh yordamchisiman. Men faqat matnni o'qiyman. Tafsilot: /about"
+INTRO = "Salom! Men guruh yordamchisiman. Matn va ovozli xabarlarni tushunaman. Tafsilot: /about"
 ABOUT = (
     "Men Choyxonachi, guruhimiz yordamchisiman.\n\n"
     "/savol - savolingizga javob beraman (yoki meni belgilang)\n"
@@ -175,17 +176,39 @@ async def cmd_poll(m: Message, command: CommandObject, assistant: Assistant, bra
     await m.answer_poll(question=poll[0], options=poll[1], is_anonymous=False)
 
 
+@router.message(in_group, F.voice | F.video_note)
+async def on_speech(m: Message, brain: Brain, assistant: Assistant):
+    """Voice and video notes are transcribed and then handled like text."""
+    media = m.voice or m.video_note
+    if (not config.OPENAI_API_KEY or not m.from_user or m.from_user.is_bot
+            or (media.duration or 0) > config.STT_MAX_SECONDS
+            or not assistant.allow(brain.store.hid(m.from_user.id), kind="stt", limit=config.STT_DAILY_LIMIT)):
+        return
+    try:
+        text = await transcribe(m.bot, media.file_id, "voice.ogg" if m.voice else "note.mp4")
+    except Exception as e:
+        logging.warning("Transcription failed (%s)", type(e).__name__)
+        return
+    logging.info("Transcribed %s: %d chars", "voice" if m.voice else "video note", len(text))
+    if text:
+        await process_text(m, text, brain, assistant)
+
+
 @router.message(in_group, F.text, ~F.text.startswith("/"))
 async def on_text(m: Message, brain: Brain, assistant: Assistant):
     if not m.from_user or m.from_user.is_bot:
         return
+    await process_text(m, m.text, brain, assistant)
+
+
+async def process_text(m: Message, text: str, brain: Brain, assistant: Assistant) -> None:
     me = await m.bot.me()
     mention = f"@{me.username}"
     # Replies count as questions only when they answer one of the bot's answers, not a tip or a poll.
     follow_up = m.reply_to_message and brain.store.is_answer(m.reply_to_message.message_id)
-    if follow_up or mention.lower() in m.text.lower():
-        spawn(answer_question(m, re.sub(re.escape(mention), "", m.text, flags=re.I).strip(), assistant, brain))
-    for link in find_links(m.text):
+    if follow_up or mention.lower() in text.lower():
+        spawn(answer_question(m, re.sub(re.escape(mention), "", text, flags=re.I).strip(), assistant, brain))
+    for link in find_links(text):
         if assistant.allow(brain.store.hid(m.from_user.id), kind="media", limit=config.MEDIA_DAILY_LIMIT):
             spawn(handle_link(m, link))
 
@@ -198,7 +221,7 @@ async def on_text(m: Message, brain: Brain, assistant: Assistant):
         s.touch_pair(u, target, sent_by=u)
 
     now = time.time()
-    brain.add({"ts": now, "u": u, "r": target, "t": normalize(m.text)})
+    brain.add({"ts": now, "u": u, "r": target, "t": normalize(text)})
     if brain.context_due(now):
         spawn(update_and_post(m.bot, brain))
     nudge = await brain.check_conflict(now)

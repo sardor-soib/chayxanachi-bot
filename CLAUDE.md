@@ -13,7 +13,7 @@ A companion bot for one Telegram group of friends that improves relationships in
 Conflicts in this group look like ignoring and message floods, not swearing. There is no list of harsh words in the code, and there must not be one.
 
 ## Principles (owner's decisions — do not change without asking)
-- Text only, Uzbek Latin. Voice messages, videos and video notes are ignored.
+- Text, Uzbek Latin. Voice messages and video notes are transcribed (OpenAI speech-to-text, only when `OPENAI_API_KEY` is set) and then handled like text; the audio is never stored. Videos are ignored. (Owner's decision 2026-12-21.)
 - Minimal storage. Message texts never touch disk: the 20-message window and the context buffer (max 80) live in RAM only. On disk: tags, pair scores, counters and a short anonymised context summary.
 - No DMs to the bot, no public `/status`: the overall picture is for the bot only.
 - In the group the bot never names people or pairs. For the LLM, people are labelled U1, U2, …
@@ -25,7 +25,7 @@ Conflicts in this group look like ignoring and message floods, not swearing. The
 - Python (3.14 on the server), aiogram 3, SQLite (`state.db`), APScheduler 3.x, anthropic (`AsyncAnthropic`, default model `claude-haiku-5-5`), aiohttp, yt-dlp, gallery-dl, ffmpeg.
 - Server: Hetzner VPS, Ubuntu, 1 GB RAM — keep memory use low. Code in `/opt/groupbot`, venv `/opt/groupbot/venv`, systemd service `groupbot` (runs as root), logs via `journalctl -u groupbot`.
 - Bot `@Chayxanachi_bot`, works only in `GROUP_ID` (filter `F.chat.id == GROUP_ID`). Group Privacy is disabled in @BotFather.
-- `.env`: `BOT_TOKEN`, `ANTHROPIC_API_KEY`, `GROUP_ID`, `SALT`; optional `OBSERVE_DAYS`, `IG_COOKIES`, `MODEL`, `DB_PATH`.
+- `.env`: `BOT_TOKEN`, `ANTHROPIC_API_KEY`, `GROUP_ID`, `SALT`; optional `OPENAI_API_KEY` (voice and video notes), `STT_MODEL`, `OBSERVE_DAYS`, `IG_COOKIES`, `MODEL`, `DB_PATH`.
 - Claude has no access to the server. Server commands are given to the owner to run.
 
 ## How the bot works (see docs/design.md)
@@ -39,7 +39,8 @@ Code is the `groupbot/` package; `bot.py` is only the entry point, so the system
 | `llm.py` | Stateless Anthropic call + all system prompts. `STYLE` (writing style: calm choyxona friend, always "siz", short and plain, no AI-isms) is appended to every prompt that writes to the group; change the bot's tone there. |
 | `tips.py` | `Brain`: RAM buffer and window, the three tip types. |
 | `assist.py` | `/savol`, mentions, `/tafsir`, `/ovoz`, per-user daily limit. |
-| `media.py` | Instagram / X download (unchanged behaviour). |
+| `media.py` | Instagram / X download, streamed from a temp folder. |
+| `stt.py` | Speech-to-text for voice messages and video notes (OpenAI transcription API, Uzbek). |
 | `handlers.py` | aiogram handlers and admin commands. |
 | `main.py` | Startup, scheduler, buffer flush on shutdown. |
 
@@ -50,7 +51,7 @@ Three tip types:
 
 Observation (relationship study only) defaults to 7 days; admins set it with `/kuzatuv N` (0 = off) and post a basic tip now with `/tavsiya`.
 
-On-demand commands for everyone (module `assist.py`, 10 LLM uses and 20 media links per person per day, counted in RAM):
+On-demand commands for everyone (module `assist.py`, 10 LLM uses, 20 media links and 30 transcriptions per person per day, stored in `state.db`):
 - `/savol <text>`, a mention of `@Chayxanachi_bot`, or a reply to one of the bot's answers (not to tips or polls): the LLM answers; a replied message is passed as context.
 - `/tafsir`: explains the quoted fragment, the replied message, or `/tafsir <text>`.
 - `/ovoz`: turns the replied message (or `/ovoz <text>`) into a non-anonymous Telegram poll (2–10 options).

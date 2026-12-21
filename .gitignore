@@ -1,0 +1,10 @@
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+state.db
+state.db-*
+venv/
+.venv/
+__pycache__/
+*.pyc

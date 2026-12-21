@@ -1,0 +1,255 @@
+import sqlite3
+import time
+
+import pytest
+
+from groupbot import config
+from groupbot.detect import clean_tag, heuristic_hit, label_messages, parse_json
+from groupbot.storage import Store
+from groupbot.tips import Brain
+
+
+def msg(u, ts, t="salom", r=""):
+    return {"ts": ts, "u": u, "r": r, "t": t}
+
+
+@pytest.fixture
+def store(tmp_path):
+    s = Store(str(tmp_path / "state.db"), "salt")
+    s.set_observation(0)
+    return s
+
+
+class FakeLLM:
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.prompts = []
+
+    async def __call__(self, system, user, max_tokens):
+        self.prompts.append(user)
+        r = self.replies.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+# ---------------------------------------------------------------- detect
+def test_heuristic_flood_and_burst():
+    flood = [msg("b", 0)] + [msg("a", i) for i in range(1, 6)]
+    assert heuristic_hit(flood)
+    calm = [msg("a" if i % 2 else "b", i * 100) for i in range(8)]
+    assert not heuristic_hit(calm)
+    burst = [msg("a" if i % 2 else "b", i) for i in range(8)]
+    assert heuristic_hit(burst)
+
+
+def test_labels_and_tags():
+    text, inv = label_messages([msg("h1", 0, "hi"), msg("h2", 1, "ok", r="h1")])
+    assert text == "U1: hi\nU2 (javob: U1): ok"
+    assert inv == {"U1": "h1", "U2": "h2"}
+    assert clean_tag("Futbol O‘yini kechqurun ertaga") == "futbol o'yini kechqurun"
+    assert clean_tag("x") == ""
+    assert parse_json('sure: {"a": 1}') == {"a": 1}
+    with pytest.raises(ValueError):
+        parse_json("no json")
+
+
+# ---------------------------------------------------------------- storage
+def test_old_db_is_upgraded_without_data_loss(tmp_path):
+    path = str(tmp_path / "old.db")
+    db = sqlite3.connect(path)
+    db.execute("CREATE TABLE meta (k TEXT PRIMARY KEY, v REAL)")
+    db.execute("INSERT INTO meta VALUES ('started_at', 123)")
+    db.execute("CREATE TABLE pair (a TEXT, b TEXT, tension REAL DEFAULT 0, last_contact REAL, PRIMARY KEY (a, b))")
+    db.execute("INSERT INTO pair (a, b, tension, last_contact) VALUES ('x', 'y', 0.5, 1)")
+    db.commit()
+    s = Store(path, "salt")
+    assert s.get("started_at") == 123
+    assert s.counts()["pairs"] == 1
+    assert s.context() == "" and s.recent_themes("basic", 5) == []
+
+
+def test_hid_matches_old_bot(store):
+    import hashlib, hmac
+    assert store.hid(42) == hmac.new(b"salt", b"42", hashlib.sha256).hexdigest()[:12]
+
+
+def test_observation(store):
+    store.set_observation(7)
+    assert store.observing()
+    store.set_observation(0)
+    assert not store.observing()
+
+
+# ---------------------------------------------------------------- context
+async def test_context_waits_for_min_messages_and_posts_only_on_change(store):
+    llm = FakeLLM(
+        {"context": "group talks football", "changed": True, "topics": ["futbol"], "plans": ["sayohat"],
+         "pairs": [["U1", "U2", "warm", "futbol"]], "message": "Futbolga birga boramizmi?"},
+        {"context": "same", "changed": False, "message": "ignored"},
+    )
+    b = Brain(store, llm)
+    for i in range(config.CONTEXT_MIN_MESSAGES - 1):
+        b.add(msg("a" if i % 2 else "b", i))
+    assert await b.update_context() is None and llm.prompts == []  # below minimum: no call
+
+    b.add(msg("a", 99))
+    assert await b.update_context() == "Futbolga birga boramizmi?"
+    assert store.context() == "group talks football"
+    assert store.tags("topic") == ["futbol"] and store.tags("plan") == ["sayohat"]
+    assert b.buffer == []
+
+    for i in range(config.CONTEXT_MIN_MESSAGES):
+        b.add(msg("a", 200 + i))
+    assert await b.update_context() is None  # context unchanged: no tip
+    assert "group talks football" in llm.prompts[1] and "sayohat" in llm.prompts[1]
+
+
+async def test_context_failure_keeps_buffer_and_delays_retry(store):
+    b = Brain(store, FakeLLM(RuntimeError("down"), {"context": "c", "changed": False}))
+    for i in range(config.CONTEXT_MIN_MESSAGES):
+        b.add(msg("a", i))
+    assert await b.update_context() is None
+    assert len(b.buffer) == config.CONTEXT_MIN_MESSAGES and store.get("ctx_fail") == 1
+    assert not b.context_due(time.time())  # waiting for the retry delay
+    b.retry_at = 0
+    await b.update_context()
+    assert b.buffer == [] and store.get("ctx_ok") == 1
+
+
+async def test_shutdown_flush_runs_on_small_buffer(store):
+    b = Brain(store, FakeLLM({"context": "c", "changed": False}))
+    b.add(msg("a", 1))
+    assert await b.update_context(force=True) is None
+    assert b.buffer == [] and store.context() == "c"
+
+
+async def test_settled_plan_is_removed(store):
+    store.add_topic("plan", "sayohat")
+    b = Brain(store, FakeLLM({"context": "c", "changed": True, "settled_plans": ["sayohat"]}))
+    b.add(msg("a", 1))
+    await b.update_context(force=True)
+    assert store.tags("plan") == []
+
+
+async def test_pair_notes_hidden_during_observation(store):
+    store.touch_pair("h1", "h2", tension_add=0.9)
+    store.set_observation(7)
+    llm = FakeLLM({"context": "c", "changed": False})
+    b = Brain(store, llm)
+    b.add(msg("a", 1))
+    await b.update_context(force=True)
+    assert "PAIR NOTES:\nnone" in llm.prompts[0]
+
+
+# ---------------------------------------------------------------- compromise
+async def test_compromise_needs_two_confirmations_and_respects_observation(store):
+    esc = {"escalation": 2, "pairs": [["U1", "U2"]], "nudge": "Ikkala fikr ham to'g'ri, o'rtada kelishaylik."}
+    b = Brain(store, FakeLLM(esc, esc))
+    for i in range(6):
+        b.add(msg("a", i))
+    b.add(msg("b", 6))
+    assert await b.check_conflict(10_000) is None  # first confirmation
+    b.last_llm = 0
+    assert await b.check_conflict(10_100) == esc["nudge"]
+    assert store.get("last_iv") == 10_100
+
+    store.set_observation(7)
+    b2 = Brain(store, FakeLLM(esc, esc))
+    b2.window = b.window
+    store.put("last_iv", 0)
+    assert await b2.check_conflict(20_000) is None
+    b2.last_llm = 0
+    assert await b2.check_conflict(20_100) is None  # observing: record only
+    assert store.counts()["pairs"] == 1  # tension still recorded
+
+
+# ---------------------------------------------------------------- basic
+async def test_basic_tip_passes_recent_themes(store):
+    store.log_tip("basic", "listening")
+    llm = FakeLLM({"theme": "keeping promises", "message": "Va'dalarimizga sodiq bo'laylik."})
+    b = Brain(store, llm)
+    assert await b.basic_tip() == "Va'dalarimizga sodiq bo'laylik."
+    assert "listening" in llm.prompts[0]
+    assert store.recent_themes("basic", 5) == ["keeping promises", "listening"]
+
+
+# ---------------------------------------------------------------- on-demand commands
+from groupbot.assist import Assistant
+
+
+def test_daily_limit_per_user_and_reset_next_day():
+    a = Assistant(FakeLLM())
+    day1 = 1_765_000_000  # fixed timestamp
+    assert all(a.allow("u1", day1) for _ in range(config.ASSIST_DAILY_LIMIT))
+    assert not a.allow("u1", day1)
+    assert a.allow("u2", day1)  # other people unaffected
+    assert a.allow("u1", day1 + config.DAY)  # next day resets
+
+
+async def test_poll_is_cleaned_to_telegram_limits():
+    opts = ["Shanba", "shanba", "Yakshanba"] + [f"v{i}" for i in range(20)]
+    a = Assistant(FakeLLM({"question": "Qachon uchrashamiz?", "options": opts}, {"question": "Q", "options": ["one"]}))
+    q, options = await a.poll("shanba yoki yakshanba?")
+    assert q == "Qachon uchrashamiz?"
+    assert options[:2] == ["Shanba", "Yakshanba"] and len(options) == config.POLL_MAX_OPTIONS
+    assert await a.poll("x") is None  # fewer than 2 options: no poll
+
+
+async def test_answer_includes_replied_message():
+    llm = FakeLLM({"answer": "Javob"})
+    a = Assistant(llm)
+    assert await a.answer("bu nima?", "asl xabar") == "Javob"
+    assert "asl xabar" in llm.prompts[0] and "bu nima?" in llm.prompts[0]
+
+
+def test_every_group_facing_prompt_has_the_style():
+    from groupbot import llm
+    for p in (llm.ESC_SYSTEM, llm.CONTEXT_SYSTEM, llm.BASIC_SYSTEM, llm.SAVOL_SYSTEM, llm.TAFSIR_SYSTEM, llm.OVOZ_SYSTEM):
+        assert p.endswith(llm.STYLE)
+
+
+# ---------------------------------------------------------------- audit fixes
+def test_reply_text_skips_thinking_and_refusals():
+    from anthropic.types import Message, TextBlock, ThinkingBlock, Usage
+    from groupbot.llm import reply_text
+
+    def msg(content, stop="end_turn"):
+        return Message(id="m", type="message", role="assistant", model="x", content=content,
+                       stop_reason=stop, usage=Usage(input_tokens=1, output_tokens=1))
+    thinking = ThinkingBlock(type="thinking", thinking="", signature="s")
+    assert parse_json(reply_text(msg([thinking, TextBlock(type="text", text='{"answer": "ok"}')]))) == {"answer": "ok"}
+    with pytest.raises(RuntimeError):
+        reply_text(msg([], stop="refusal"))
+    with pytest.raises(ValueError):  # truncated before any text: a clear error, not AttributeError
+        parse_json(reply_text(msg([thinking], stop="max_tokens")))
+
+
+async def test_x_media_only_from_twitter_hosts():
+    from groupbot.media import fetch_bytes
+
+    class NoNetwork:
+        def get(self, *a, **k):
+            raise AssertionError("must not request this URL")
+    for url in ("http://pbs.twimg.com/a.jpg", "https://127.0.0.1/x", "https://evil.example/pbs.twimg.com"):
+        assert await fetch_bytes(NoNetwork(), url) is None
+
+
+def test_media_and_llm_limits_are_separate():
+    a = Assistant(FakeLLM())
+    now = 1_765_000_000
+    assert all(a.allow("u", now, kind="media", limit=2) for _ in range(2))
+    assert not a.allow("u", now, kind="media", limit=2)
+    assert a.allow("u", now)  # LLM uses are counted separately
+
+
+async def test_background_task_errors_are_logged(caplog):
+    import asyncio
+    from groupbot.handlers import spawn
+
+    async def boom():
+        raise ValueError("x")
+    spawn(boom())
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert "Background task failed (ValueError)" in caplog.text

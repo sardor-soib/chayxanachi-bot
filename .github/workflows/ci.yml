@@ -24,6 +24,7 @@ jobs:
           cache: pip
           cache-dependency-path: requirements*.txt
       - run: pip install -q -r requirements-dev.txt
+      - run: ruff check .
       - run: python -m pytest -q
 
   deploy:

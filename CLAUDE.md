@@ -70,7 +70,7 @@ The old `bot.py` only called the LLM digest after 30 messages, or at 18:00 with 
 ## How to work
 - Answer briefly. Before editing, show exactly what changes.
 - Branches: work on `dev` (or a feature branch from it); the owner merges to `main` themselves. Never push to `main`.
-- After edits: `python -m pytest` (needs `requirements-dev.txt`). CI runs the same tests on every push.
+- After edits: `ruff check .` and `python -m pytest` (both need `requirements-dev.txt`). CI runs the same tests on every push.
 - Deploy is automatic: merging to `main` deploys to the server via GitHub Actions (`.github/workflows/ci.yml`, `deploy/deploy.sh`, setup in `docs/deploy.md`). Never change the deploy to touch `.env`, `state.db` or `venv/`.
 - LLM replies can start with a thinking block: read text through `llm.reply_text()`, never `resp.content[0]`.
 - `requirements.txt` is pinned to the versions CI tested; upgrade them on purpose in their own commit (yt-dlp and gallery-dl float and are upgraded on every deploy).

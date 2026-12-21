@@ -1,9 +1,12 @@
 import sqlite3
 import time
 
+from types import SimpleNamespace as NS
+
 import pytest
 
-from groupbot import config
+from groupbot import config, handlers
+from groupbot.assist import Assistant
 from groupbot.detect import clean_tag, heuristic_hit, label_messages, parse_json
 from groupbot.storage import Store
 from groupbot.tips import Brain
@@ -70,7 +73,8 @@ def test_old_db_is_upgraded_without_data_loss(tmp_path):
 
 
 def test_hid_matches_old_bot(store):
-    import hashlib, hmac
+    import hashlib
+    import hmac
     assert store.hid(42) == hmac.new(b"salt", b"42", hashlib.sha256).hexdigest()[:12]
 
 
@@ -175,8 +179,6 @@ async def test_basic_tip_passes_recent_themes(store):
 
 
 # ---------------------------------------------------------------- on-demand commands
-from groupbot.assist import Assistant
-
 
 def test_daily_limit_per_user_and_reset_next_day(store):
     a = Assistant(store, FakeLLM())
@@ -322,10 +324,6 @@ async def test_failed_daily_tip_is_retried_once():
 
 
 # ---------------------------------------------------------------- handlers
-from types import SimpleNamespace as NS
-
-from groupbot import handlers
-
 
 def user(uid, is_bot=False):
     return NS(id=uid, is_bot=is_bot)
@@ -362,7 +360,7 @@ async def run_on_text(m, store):
 
 async def test_mention_is_a_question_without_the_mention(store, spawned):
     await run_on_text(tg_msg("@chayxanachi_bot qalaysiz?"), store)
-    assert [(n, l["question"]) for n, l in spawned] == [("answer_question", "qalaysiz?")]
+    assert [(name, local["question"]) for name, local in spawned] == [("answer_question", "qalaysiz?")]
 
 
 async def test_reply_to_bot_answer_is_a_follow_up_but_reply_to_a_person_is_not(store, spawned):

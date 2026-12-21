@@ -119,7 +119,8 @@ class Store:
             "SELECT theme FROM tip_log WHERE kind=? ORDER BY ts DESC, rowid DESC LIMIT ?", (kind, limit))]
 
     def counts(self) -> dict[str, int]:
-        one = lambda sql: self.db.execute(sql).fetchone()[0]
+        def one(sql):
+            return self.db.execute(sql).fetchone()[0]
         return {
             "topics": one("SELECT COUNT(*) FROM topic WHERE kind='topic'"),
             "plans": one("SELECT COUNT(*) FROM topic WHERE kind='plan'"),

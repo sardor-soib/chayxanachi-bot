@@ -1,4 +1,5 @@
 """Instagram / X media download. Nothing is stored: temp files are deleted after sending.
+Files stay on disk and are streamed to Telegram, so a 50 MB video never sits in RAM.
 
 X goes through api.fxtwitter.com (third party); Instagram through yt-dlp with gallery-dl as fallback.
 """
@@ -11,7 +12,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import BufferedInputFile, InputMediaPhoto, InputMediaVideo, Message
+from aiogram.types import FSInputFile, InputMediaPhoto, InputMediaVideo, Message
 
 from . import config
 
@@ -32,24 +33,27 @@ def find_links(text: str) -> list[tuple]:
 X_MEDIA_HOSTS = {"pbs.twimg.com", "video.twimg.com"}
 
 
-async def fetch_bytes(session: aiohttp.ClientSession, url: str) -> bytes | None:
+async def fetch_to(session: aiohttp.ClientSession, url: str, dest: Path) -> int:
+    """Stream url into dest; returns its size, or 0 if refused or too large."""
     # URLs come from a third party (fxtwitter): fetch only Twitter's media hosts, never follow redirects.
     u = urlsplit(url)
     if u.scheme != "https" or u.hostname not in X_MEDIA_HOSTS:
-        return None
+        return 0
     async with session.get(url, allow_redirects=False) as r:
         if r.status != 200 or (r.content_length and r.content_length > config.MAX_BYTES):
-            return None
-        buf = bytearray()
-        async for chunk in r.content.iter_chunked(1 << 16):
-            buf += chunk
-            if len(buf) > config.MAX_BYTES:
-                return None
-        return bytes(buf)
+            return 0
+        size = 0
+        with dest.open("wb") as f:
+            async for chunk in r.content.iter_chunked(1 << 16):
+                size += len(chunk)
+                if size > config.MAX_BYTES:
+                    return 0
+                f.write(chunk)
+        return size
 
 
-async def get_x_media(user: str, tid: str) -> list | None:
-    """None = error; [] = the post has no media."""
+async def get_x_media(user: str, tid: str, outdir: str) -> list | None:
+    """None = error; [] = the post has no media. Items are (kind, path)."""
     out: list = []
     total = 0
     try:
@@ -65,10 +69,10 @@ async def get_x_media(user: str, tid: str) -> list | None:
             for kind, url in items[:10]:
                 if not url or total > config.TOTAL_CAP:
                     continue
-                blob = await fetch_bytes(s, url)
-                if blob:
-                    total += len(blob)
-                    out.append((kind, blob, f"x_{len(out)}.{'mp4' if kind == 'video' else 'jpg'}"))
+                dest = Path(outdir) / f"x_{len(out)}.{'mp4' if kind == 'video' else 'jpg'}"
+                if size := await fetch_to(s, url, dest):
+                    total += size
+                    out.append((kind, dest))
     except Exception as e:  # type only: the traceback can contain the link
         logging.warning("X media error (%s)", type(e).__name__)
         return None
@@ -124,57 +128,58 @@ async def _gallery_dl(url: str, outdir: str) -> None:
         logging.info("gallery-dl not installed, photo fallback skipped")
 
 
-async def get_ig_media(url: str) -> list:
-    with tempfile.TemporaryDirectory() as tmp:
-        await asyncio.to_thread(_ytdlp_sync, url, tmp)
+async def get_ig_media(url: str, tmp: str) -> list:
+    """Items are (kind, path) inside tmp."""
+    await asyncio.to_thread(_ytdlp_sync, url, tmp)
+    files = [f for f in sorted(Path(tmp).iterdir()) if f.suffix.lower() in VIDEO_EXT | PHOTO_EXT]
+    if not files:
+        await _gallery_dl(url, tmp)
         files = [f for f in sorted(Path(tmp).iterdir()) if f.suffix.lower() in VIDEO_EXT | PHOTO_EXT]
-        if not files:
-            await _gallery_dl(url, tmp)
-            files = [f for f in sorted(Path(tmp).iterdir()) if f.suffix.lower() in VIDEO_EXT | PHOTO_EXT]
-        out: list = []
-        total = 0
-        for f in files[:10]:
-            size = f.stat().st_size
-            if size > config.MAX_BYTES or total + size > config.TOTAL_CAP:
-                continue
-            total += size
-            kind = "video" if f.suffix.lower() in VIDEO_EXT else "photo"
-            out.append((kind, f.read_bytes(), f.name))
-        return out
+    out: list = []
+    total = 0
+    for f in files[:10]:
+        size = f.stat().st_size
+        if size > config.MAX_BYTES or total + size > config.TOTAL_CAP:
+            continue
+        total += size
+        kind = "video" if f.suffix.lower() in VIDEO_EXT else "photo"
+        out.append((kind, f))
+    return out
 
 
 async def send_media(m: Message, items: list) -> None:
     if len(items) == 1:
-        kind, blob, name = items[0]
+        kind, path = items[0]
         try:
             if kind == "video":
-                await m.reply_video(BufferedInputFile(blob, filename=name), supports_streaming=True)
+                await m.reply_video(FSInputFile(path), supports_streaming=True)
             else:
-                await m.reply_photo(BufferedInputFile(blob, filename=name))
+                await m.reply_photo(FSInputFile(path))
         except TelegramBadRequest:  # e.g. photo too large: send as a file
-            await m.reply_document(BufferedInputFile(blob, filename=name))
+            await m.reply_document(FSInputFile(path))
         return
     group = [
-        (InputMediaVideo if k == "video" else InputMediaPhoto)(media=BufferedInputFile(b, filename=n))
-        for k, b, n in items
+        (InputMediaVideo if k == "video" else InputMediaPhoto)(media=FSInputFile(p))
+        for k, p in items
     ]
     try:
         await m.reply_media_group(group)
     except TelegramBadRequest:
-        for _, b, n in items:
-            await m.reply_document(BufferedInputFile(b, filename=n))
+        for _, p in items:
+            await m.reply_document(FSInputFile(p))
 
 
 async def handle_link(m: Message, link: tuple) -> None:
     async with dl_sem:
+        tmp = tempfile.TemporaryDirectory()
         try:
             await m.bot.send_chat_action(m.chat.id, "upload_video")
             if link[0] == "x":
-                items = await get_x_media(link[1], link[2])
+                items = await get_x_media(link[1], link[2], tmp.name)
                 if items == []:
                     return  # text-only post: stay silent
             else:
-                items = await get_ig_media(link[1])
+                items = await get_ig_media(link[1], tmp.name)
             if not items:
                 logging.info("Download (%s): no result", link[0])
                 await m.reply(FAIL_TEXT)
@@ -187,3 +192,5 @@ async def handle_link(m: Message, link: tuple) -> None:
                 await m.reply(FAIL_TEXT)
             except Exception:
                 pass
+        finally:
+            tmp.cleanup()

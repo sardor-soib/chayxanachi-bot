@@ -54,7 +54,7 @@ POLL_MAX_OPTIONS = 10
 
 # Media download.
 MAX_BYTES = 49_000_000  # Telegram bot upload limit is ~50 MB
-TOTAL_CAP = 90_000_000  # per link, to protect RAM
+TOTAL_CAP = 90_000_000  # per link, to protect the temp disk
 
 # LLM token limits.
 # Thinking counts toward these limits, so they are far above the length of the JSON itself.

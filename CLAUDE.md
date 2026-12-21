@@ -34,7 +34,7 @@ Code is the `groupbot/` package; `bot.py` is only the entry point, so the system
 | Module | Role |
 |---|---|
 | `config.py` | Every constant and default; secrets from `.env`. Change values here, nowhere else. |
-| `storage.py` | SQLite `state.db`: `meta`, `pair`, `topic`, `pair_topic` (old) + `tip_log`, `context` (new). Opens old databases without losing data. |
+| `storage.py` | SQLite `state.db`: `meta`, `pair`, `topic`, `pair_topic` (old) + `tip_log`, `context`, `usage` (daily limits), `answer` (bot answer ids) (new). Opens old databases without losing data. |
 | `detect.py` | Pure helpers: normalisation, U1/U2 labelling, flow heuristic, JSON parsing. |
 | `llm.py` | Stateless Anthropic call + all system prompts. `STYLE` (writing style: calm choyxona friend, always "siz", short and plain, no AI-isms) is appended to every prompt that writes to the group; change the bot's tone there. |
 | `tips.py` | `Brain`: RAM buffer and window, the three tip types. |

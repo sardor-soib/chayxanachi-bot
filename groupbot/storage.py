@@ -22,6 +22,8 @@ class Store:
         x("CREATE TABLE IF NOT EXISTS pair_topic (a TEXT, b TEXT, tag TEXT, weight REAL, last_seen REAL, PRIMARY KEY (a, b, tag))")
         x("CREATE TABLE IF NOT EXISTS tip_log (kind TEXT, theme TEXT, ts REAL)")
         x("CREATE TABLE IF NOT EXISTS context (id INTEGER PRIMARY KEY CHECK (id = 1), summary TEXT, updated REAL)")
+        x("CREATE TABLE IF NOT EXISTS usage (user TEXT, day TEXT, kind TEXT, n INTEGER, PRIMARY KEY (user, day, kind))")
+        x("CREATE TABLE IF NOT EXISTS answer (id INTEGER PRIMARY KEY)")  # bot answers that replies can follow up
         self.db.commit()
 
     # ---- meta
@@ -117,13 +119,35 @@ class Store:
             "SELECT theme FROM tip_log WHERE kind=? ORDER BY ts DESC, rowid DESC LIMIT ?", (kind, limit))]
 
     def counts(self) -> dict[str, int]:
-        one = lambda sql: self.db.execute(sql).fetchone()[0]
+        def one(sql):
+            return self.db.execute(sql).fetchone()[0]
         return {
             "topics": one("SELECT COUNT(*) FROM topic WHERE kind='topic'"),
             "plans": one("SELECT COUNT(*) FROM topic WHERE kind='plan'"),
             "pairs": one("SELECT COUNT(*) FROM pair"),
             "context_chars": len(self.context()),
         }
+
+    # ---- on-demand limits and answer ids (survive restarts)
+    def use(self, user: str, day: str, kind: str, limit: int) -> bool:
+        """Count one use of `kind` today; False once the limit is reached."""
+        q = self.db.execute
+        q("DELETE FROM usage WHERE day != ?", (day,))
+        row = q("SELECT n FROM usage WHERE user=? AND day=? AND kind=?", (user, day, kind)).fetchone()
+        if row and row[0] >= limit:
+            self.db.commit()
+            return False
+        q("INSERT INTO usage VALUES (?, ?, ?, 1) ON CONFLICT(user, day, kind) DO UPDATE SET n=n+1", (user, day, kind))
+        self.db.commit()
+        return True
+
+    def add_answer(self, message_id: int) -> None:
+        self.db.execute("INSERT OR IGNORE INTO answer VALUES (?)", (message_id,))
+        self.db.execute("DELETE FROM answer WHERE id NOT IN (SELECT id FROM answer ORDER BY id DESC LIMIT 500)")
+        self.db.commit()
+
+    def is_answer(self, message_id: int) -> bool:
+        return self.db.execute("SELECT 1 FROM answer WHERE id=?", (message_id,)).fetchone() is not None
 
     # ---- daily decay and cleanup (minimal storage)
     def decay(self, now: float | None = None) -> None:

@@ -1,7 +1,7 @@
-# Deploy (GitLab CI → Hetzner)
+# Deploy (GitHub Actions → Hetzner)
 
-- **Every push / merge request:** `test` job runs `pytest` on Python 3.14.
-- **Merge to `main`:** after tests pass, `deploy` uploads `bot.py`, `groupbot/`, `requirements.txt` to
+- **Every push / pull request:** `test` job (`.github/workflows/ci.yml`) runs `pytest` on Python 3.14.
+- **Push or merge to `main`:** after tests pass, `deploy` uploads `bot.py`, `groupbot/`, `requirements.txt` to
   `/opt/groupbot/.release/` and runs `deploy/deploy.sh` on the server:
   1. `pip install -r requirements.txt` into the existing venv, compile check;
   2. consistent backup `state.db` → `state.db.bak`;
@@ -9,15 +9,15 @@
   4. `systemctl restart groupbot`, wait 15 s; if the service is not active, roll back to `.previous/`,
      restart and fail the pipeline (last 30 log lines are in the job output).
 - Never touched: `.env`, `state.db`, `venv/`, cookies or any other file in `/opt/groupbot`.
-- Pushes to `dev` never deploy; protected variables are only visible to `main`.
+- Pushes to `dev` never deploy; the secrets live in the `production` environment, which only `main` may use.
 
 ## One-time setup
 
 ### 1. Key pair (on your computer)
 ```bash
-ssh-keygen -t ed25519 -N "" -C gitlab-ci -f groupbot_ci
+ssh-keygen -t ed25519 -N "" -C github-ci -f groupbot_ci
 ```
-`groupbot_ci.pub` goes to the server, `groupbot_ci` (private) goes to GitLab.
+`groupbot_ci.pub` goes to the server, `groupbot_ci` (private) goes to GitHub.
 
 ### 2. Server (as root)
 ```bash
@@ -41,18 +41,20 @@ If `IG_COOKIES` points to a file outside `/opt/groupbot`, make it readable by `d
 The bot's own secrets (`.env`) stay reachable by the CI key: whoever can deploy code can read them.
 That is unavoidable; the rest of the server is not.
 
-### 3. GitLab → Settings → CI/CD → Variables (all **Protected**)
-| Key | Type | Value |
-|---|---|---|
-| `SSH_PRIVATE_KEY` | File | contents of `groupbot_ci` |
-| `SSH_KNOWN_HOSTS` | Variable | output of `ssh-keyscan -t ed25519 <server-ip>` (run it from your computer) |
-| `DEPLOY_HOST` | Variable | server IP or hostname |
+### 3. GitHub → Settings → Environments → New environment `production`
+Under **Deployment branches and tags** choose "Selected branches" and add `main`.
+Then add these **environment secrets**:
 
-`main` must stay a protected branch (GitLab default), otherwise protected variables are not passed.
+| Name | Value |
+|---|---|
+| `SSH_PRIVATE_KEY` | contents of `groupbot_ci` |
+| `SSH_KNOWN_HOSTS` | output of `ssh-keyscan -t ed25519 <server-ip>` (run it from your computer) |
+| `DEPLOY_HOST` | server IP or hostname |
+
+Optional environment variable `DEPLOY_USER` (default `deploy`).
 
 ### 4. Runners
-The jobs use GitLab.com shared runners. If the pipeline says the account needs validation, verify the
-account once (GitLab asks for a phone or card) or register your own runner.
+The jobs use GitHub-hosted `ubuntu-latest` runners; nothing to set up.
 
 ## Manual rollback
 ```bash

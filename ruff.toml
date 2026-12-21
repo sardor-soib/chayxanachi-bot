@@ -1,0 +1,4 @@
+line-length = 135
+
+[lint]
+select = ["E", "F"]  # real bugs and basic style only

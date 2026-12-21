@@ -50,7 +50,7 @@ All tips are in Uzbek (Latin script) and carry the Foydali / O'rinsiz buttons.
 ## Commands
 Admins: `/kuzatuv N`, `/tavsiya` (post a basic tip now).
 
-Everyone (10 LLM uses per person per day, RAM counter):
+Everyone (10 LLM uses, 20 media links and 30 transcriptions per person per day, stored in `state.db`):
 - `/savol <text>`, a mention of the bot, or a reply to the bot — direct question to the LLM; a replied message is passed as context.
 - `/tafsir` — explains a quoted fragment, the replied message, or `/tafsir <text>`.
 - `/ovoz` — turns the replied message or `/ovoz <text>` into a non-anonymous Telegram poll (2–10 options).
@@ -62,12 +62,13 @@ Decision 2026-12-01: `/test`, `/real` and `/tekshir` removed by the owner.
 ```
 groupbot/
   config.py      all constants and defaults (env overrides where needed)
-  storage.py     SQLite: meta, pair, topic, pair_topic, tip_log, context
+  storage.py     SQLite: meta, pair, topic, pair_topic, tip_log, context, usage, answer
   llm.py         Anthropic calls + JSON parsing
   detect.py      flow heuristic, labelling (pure, tested)
   tips.py        basic / context / compromise logic
   assist.py      /savol, mentions, /tafsir, /ovoz, daily limit
-  media.py       Instagram / X download (moved as is)
+  media.py       Instagram / X download, streamed from a temp folder
+  stt.py         voice / video note transcription (OpenAI)
   handlers.py    aiogram handlers and commands
   main.py        startup, scheduler, SIGTERM flush
 tests/           pytest for detect, tips, storage, config
@@ -81,3 +82,5 @@ Same `.env`, same systemd service (`python -m groupbot.main`). Existing `state.d
 
 - 2026-12-01: the context summary is stored on disk (derived, anonymised, ≤ 1500 chars) — approved by the owner.
 - 2026-12-01: `bot.py` stays as the entry point so the systemd unit does not change.
+- 2026-12-21: voice messages and video notes are transcribed (OpenAI `gpt-4o-transcribe`, Uzbek) and handled like text; off without `OPENAI_API_KEY`. The Bot API has no transcription method and Claude takes no audio.
+- 2026-12-21: daily limits and bot answer ids moved from RAM to `state.db`; a failed daily tip is retried once after 15 min.

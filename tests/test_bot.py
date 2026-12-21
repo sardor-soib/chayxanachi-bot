@@ -1,9 +1,12 @@
 import sqlite3
 import time
 
+from types import SimpleNamespace as NS
+
 import pytest
 
-from groupbot import config
+from groupbot import config, handlers
+from groupbot.assist import Assistant
 from groupbot.detect import clean_tag, heuristic_hit, label_messages, parse_json
 from groupbot.storage import Store
 from groupbot.tips import Brain
@@ -70,7 +73,8 @@ def test_old_db_is_upgraded_without_data_loss(tmp_path):
 
 
 def test_hid_matches_old_bot(store):
-    import hashlib, hmac
+    import hashlib
+    import hmac
     assert store.hid(42) == hmac.new(b"salt", b"42", hashlib.sha256).hexdigest()[:12]
 
 
@@ -175,11 +179,9 @@ async def test_basic_tip_passes_recent_themes(store):
 
 
 # ---------------------------------------------------------------- on-demand commands
-from groupbot.assist import Assistant
 
-
-def test_daily_limit_per_user_and_reset_next_day():
-    a = Assistant(FakeLLM())
+def test_daily_limit_per_user_and_reset_next_day(store):
+    a = Assistant(store, FakeLLM())
     day1 = 1_765_000_000  # fixed timestamp
     assert all(a.allow("u1", day1) for _ in range(config.ASSIST_DAILY_LIMIT))
     assert not a.allow("u1", day1)
@@ -187,18 +189,29 @@ def test_daily_limit_per_user_and_reset_next_day():
     assert a.allow("u1", day1 + config.DAY)  # next day resets
 
 
-async def test_poll_is_cleaned_to_telegram_limits():
+def test_limits_and_answers_survive_restart(tmp_path):
+    path = str(tmp_path / "s.db")
+    now = 1_765_000_000
+    a = Assistant(Store(path, "salt"), FakeLLM())
+    assert all(a.allow("u", now, kind="media", limit=2) for _ in range(2))
+    a.store.add_answer(77)
+    s2 = Store(path, "salt")  # restart
+    assert not Assistant(s2, FakeLLM()).allow("u", now, kind="media", limit=2)
+    assert s2.is_answer(77) and not s2.is_answer(78)
+
+
+async def test_poll_is_cleaned_to_telegram_limits(store):
     opts = ["Shanba", "shanba", "Yakshanba"] + [f"v{i}" for i in range(20)]
-    a = Assistant(FakeLLM({"question": "Qachon uchrashamiz?", "options": opts}, {"question": "Q", "options": ["one"]}))
+    a = Assistant(store, FakeLLM({"question": "Qachon uchrashamiz?", "options": opts}, {"question": "Q", "options": ["one"]}))
     q, options = await a.poll("shanba yoki yakshanba?")
     assert q == "Qachon uchrashamiz?"
     assert options[:2] == ["Shanba", "Yakshanba"] and len(options) == config.POLL_MAX_OPTIONS
     assert await a.poll("x") is None  # fewer than 2 options: no poll
 
 
-async def test_answer_includes_replied_message():
+async def test_answer_includes_replied_message(store):
     llm = FakeLLM({"answer": "Javob"})
-    a = Assistant(llm)
+    a = Assistant(store, llm)
     assert await a.answer("bu nima?", "asl xabar") == "Javob"
     assert "asl xabar" in llm.prompts[0] and "bu nima?" in llm.prompts[0]
 
@@ -226,17 +239,18 @@ def test_reply_text_skips_thinking_and_refusals():
 
 
 async def test_x_media_only_from_twitter_hosts():
-    from groupbot.media import fetch_bytes
+    from pathlib import Path
+    from groupbot.media import fetch_to
 
     class NoNetwork:
         def get(self, *a, **k):
             raise AssertionError("must not request this URL")
     for url in ("http://pbs.twimg.com/a.jpg", "https://127.0.0.1/x", "https://evil.example/pbs.twimg.com"):
-        assert await fetch_bytes(NoNetwork(), url) is None
+        assert await fetch_to(NoNetwork(), url, Path("unused")) == 0
 
 
-def test_media_and_llm_limits_are_separate():
-    a = Assistant(FakeLLM())
+def test_media_and_llm_limits_are_separate(store):
+    a = Assistant(store, FakeLLM())
     now = 1_765_000_000
     assert all(a.allow("u", now, kind="media", limit=2) for _ in range(2))
     assert not a.allow("u", now, kind="media", limit=2)
@@ -253,3 +267,159 @@ async def test_background_task_errors_are_logged(caplog):
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     assert "Background task failed (ValueError)" in caplog.text
+
+
+async def test_media_is_sent_from_disk_and_temp_dir_removed(monkeypatch):
+    from aiogram.types import FSInputFile
+    from groupbot import media
+    seen = {}
+
+    async def fake_x(user, tid, outdir):
+        p = media.Path(outdir) / "x_0.jpg"
+        p.write_bytes(b"jpg")
+        seen["dir"] = media.Path(outdir)
+        return [("photo", p)]
+
+    class Bot:
+        async def send_chat_action(self, *a): pass
+
+    class Msg:
+        chat = type("C", (), {"id": 1})
+        bot = Bot()
+        async def reply_photo(self, f):
+            seen["file"] = f
+            assert f.path.read_bytes() == b"jpg"  # still on disk while sending
+    monkeypatch.setattr(media, "get_x_media", fake_x)
+    await media.handle_link(Msg(), ("x", "u", "1"))
+    assert isinstance(seen["file"], FSInputFile)
+    assert not seen["dir"].exists()
+
+
+async def test_failed_daily_tip_is_retried_once():
+    from groupbot import main
+
+    class FakeBrain:
+        def __init__(self, *tips):
+            self.tips = list(tips)
+        async def basic_tip(self):
+            return self.tips.pop(0)
+
+    class Sched:
+        jobs = []
+        def add_job(self, fn, trigger, run_date, args):
+            self.jobs.append(args)
+
+    class Bot:
+        sent = []
+        async def send_message(self, chat, text, reply_markup=None):
+            self.sent.append(text)
+
+    sched, bot = Sched(), Bot()
+    await main.basic(bot, FakeBrain(None), sched)
+    assert len(sched.jobs) == 1 and bot.sent == []
+    await main.basic(*sched.jobs[0][:1], FakeBrain(None), sched, retry=False)  # second failure: no more retries
+    assert len(sched.jobs) == 1
+    await main.basic(bot, FakeBrain("Maslahat"), sched)
+    assert bot.sent == ["Maslahat"]
+
+
+# ---------------------------------------------------------------- handlers
+
+def user(uid, is_bot=False):
+    return NS(id=uid, is_bot=is_bot)
+
+
+class FakeTgBot:
+    async def me(self):
+        return NS(username="Chayxanachi_bot")
+
+
+def tg_msg(text, uid=1, reply_to=None, quote=None):
+    async def answer(*a, **k):
+        pass
+    return NS(text=text, from_user=user(uid), reply_to_message=reply_to, quote=quote,
+              bot=FakeTgBot(), answer=answer)
+
+
+@pytest.fixture
+def spawned(monkeypatch):
+    calls = []
+
+    def fake_spawn(coro):
+        calls.append((coro.cr_code.co_name, coro.cr_frame.f_locals))
+        coro.close()
+    monkeypatch.setattr(handlers, "spawn", fake_spawn)
+    return calls
+
+
+async def run_on_text(m, store):
+    brain = Brain(store, FakeLLM())
+    await handlers.on_text(m, brain, Assistant(store, FakeLLM()))
+    return brain
+
+
+async def test_mention_is_a_question_without_the_mention(store, spawned):
+    await run_on_text(tg_msg("@chayxanachi_bot qalaysiz?"), store)
+    assert [(name, local["question"]) for name, local in spawned] == [("answer_question", "qalaysiz?")]
+
+
+async def test_reply_to_bot_answer_is_a_follow_up_but_reply_to_a_person_is_not(store, spawned):
+    store.add_answer(10)
+    await run_on_text(tg_msg("va keyin?", reply_to=NS(message_id=10, from_user=user(99, is_bot=True))), store)
+    assert [n for n, _ in spawned] == ["answer_question"]
+    spawned.clear()
+    await run_on_text(tg_msg("ha", uid=1, reply_to=NS(message_id=11, from_user=user(2))), store)
+    assert spawned == [] and store.counts()["pairs"] == 1
+
+
+async def test_links_respect_the_media_limit(store, spawned, monkeypatch):
+    monkeypatch.setattr(config, "MEDIA_DAILY_LIMIT", 1)
+    for _ in range(2):
+        await run_on_text(tg_msg("https://x.com/a/status/1"), store)
+    assert [n for n, _ in spawned] == ["handle_link"]
+
+
+def test_replied_text_prefers_the_quote():
+    assert handlers.replied_text(NS(quote=NS(text="part"), reply_to_message=NS(text="all"))) == "part"
+    assert handlers.replied_text(NS(quote=None, reply_to_message=NS(text=None, caption="cap"))) == "cap"
+    assert handlers.replied_text(NS(quote=None, reply_to_message=None)) == ""
+
+
+async def test_feedback_counts_one_vote_per_message(store):
+    from aiogram.exceptions import TelegramBadRequest
+    pressed = []
+
+    async def edit(reply_markup=None):
+        if pressed:
+            raise TelegramBadRequest(method=None, message="not modified")
+        pressed.append(1)
+
+    async def cb_answer(text):
+        pass
+    cb = NS(data="bt:1", message=NS(edit_reply_markup=edit), answer=cb_answer)
+    brain = Brain(store, FakeLLM())
+    await handlers.on_feedback(cb, brain)
+    await handlers.on_feedback(cb, brain)
+    assert store.get("bt_ok") == 1
+
+
+async def test_voice_is_transcribed_and_handled_like_text(store, spawned, monkeypatch):
+    calls = []
+
+    async def fake_transcribe(bot, file_id, filename):
+        calls.append(filename)
+        return "Ertaga futbolga boramizmi?"
+    monkeypatch.setattr(handlers, "transcribe", fake_transcribe)
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "k")
+    m = tg_msg(None)
+    m.voice, m.video_note = NS(file_id="f", duration=5), None
+    brain = Brain(store, FakeLLM())
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    assert calls == ["voice.ogg"] and brain.buffer[0]["t"] == "ertaga futbolga boramizmi?"
+
+    m.voice = NS(file_id="f", duration=config.STT_MAX_SECONDS + 1)  # too long: skipped
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    monkeypatch.setattr(config, "OPENAI_API_KEY", "")  # no key: voice ignored as before
+    m.voice = NS(file_id="f", duration=5)
+    await handlers.on_speech(m, brain, Assistant(store, FakeLLM()))
+    assert calls == ["voice.ogg"]
